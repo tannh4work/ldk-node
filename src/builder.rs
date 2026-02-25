@@ -228,7 +228,6 @@ impl std::error::Error for BuildError {}
 /// - Wallet entropy is sourced from a `keys_seed` file located under [`Config::storage_dir_path`]
 /// - Chain data is sourced from the Esplora endpoint `https://blockstream.info/api`
 /// - Gossip data is sourced via the peer-to-peer network
-#[derive(Debug)]
 pub struct NodeBuilder {
 	config: Config,
 	entropy_source_config: Option<EntropySourceConfig>,
@@ -237,6 +236,22 @@ pub struct NodeBuilder {
 	liquidity_source_config: Option<LiquiditySourceConfig>,
 	log_writer_config: Option<LogWriterConfig>,
 	custom_gossip_enabled: bool,
+	tee_signer_factory: Option<Arc<dyn crate::wallet::TeeSignerFactory>>,
+}
+
+impl std::fmt::Debug for NodeBuilder {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("NodeBuilder")
+			.field("config", &self.config)
+			.field("entropy_source_config", &self.entropy_source_config)
+			.field("chain_data_source_config", &self.chain_data_source_config)
+			.field("gossip_source_config", &self.gossip_source_config)
+			.field("liquidity_source_config", &self.liquidity_source_config)
+			.field("log_writer_config", &self.log_writer_config)
+			.field("custom_gossip_enabled", &self.custom_gossip_enabled)
+			.field("tee_signer_factory", &self.tee_signer_factory.as_ref().map(|_| "TeeSignerFactory"))
+			.finish()
+	}
 }
 
 impl NodeBuilder {
@@ -262,6 +277,7 @@ impl NodeBuilder {
 			liquidity_source_config,
 			log_writer_config,
 			custom_gossip_enabled,
+			tee_signer_factory: None,
 		}
 	}
 
@@ -278,6 +294,18 @@ impl NodeBuilder {
 	/// [`WALLET_KEYS_SEED_LEN`] seed bytes.
 	pub fn set_entropy_seed_bytes(&mut self, seed_bytes: [u8; WALLET_KEYS_SEED_LEN]) -> &mut Self {
 		self.entropy_source_config = Some(EntropySourceConfig::SeedBytes(seed_bytes));
+		self
+	}
+
+	/// Sets a TEE signer factory for hardware-backed Lightning channel signing.
+	///
+	/// When set, new channel signers will be created through the factory instead of
+	/// the default software path. Existing channels (read from disk) always use the
+	/// software signer via `read_chan_signer`.
+	pub fn set_tee_signer_factory(
+		&mut self, factory: Arc<dyn crate::wallet::TeeSignerFactory>,
+	) -> &mut Self {
+		self.tee_signer_factory = Some(factory);
 		self
 	}
 
@@ -677,6 +705,7 @@ impl NodeBuilder {
 			seed_bytes,
 			logger,
 			Arc::new(vss_store),
+			self.tee_signer_factory.clone(),
 		)
 	}
 
@@ -700,6 +729,7 @@ impl NodeBuilder {
 			seed_bytes,
 			logger,
 			kv_store,
+			self.tee_signer_factory.clone(),
 		)
 	}
 }
@@ -1041,6 +1071,7 @@ fn build_with_store_internal(
 	gossip_source_config: Option<&GossipSourceConfig>,
 	liquidity_source_config: Option<&LiquiditySourceConfig>, custom_gossip_enabled: bool,
 	seed_bytes: [u8; 64], logger: Arc<Logger>, kv_store: Arc<DynStore>,
+	tee_signer_factory: Option<Arc<dyn crate::wallet::TeeSignerFactory>>,
 ) -> Result<Node, BuildError> {
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
@@ -1246,13 +1277,17 @@ fn build_with_store_internal(
 	})?;
 
 	let ldk_seed_bytes: [u8; 32] = xprv.private_key.secret_bytes();
-	let keys_manager = Arc::new(KeysManager::new(
+	let mut km = KeysManager::new(
 		&ldk_seed_bytes,
 		cur_time.as_secs(),
 		cur_time.subsec_nanos(),
 		Arc::clone(&wallet),
 		Arc::clone(&logger),
-	));
+	);
+	if let Some(factory) = tee_signer_factory {
+		km.set_tee_signer_factory(factory);
+	}
+	let keys_manager = Arc::new(km);
 
 	// Initialize the network graph, scorer, and router
 	let network_graph =

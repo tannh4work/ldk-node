@@ -147,6 +147,7 @@ use types::{
 	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{ChannelDetails, CustomTlvRecord, PeerDetails, UserChannelId};
+pub use wallet::{HybridSigner, TeeSignerFactory};
 
 #[cfg(tokio_unstable)]
 use logger::log_trace;

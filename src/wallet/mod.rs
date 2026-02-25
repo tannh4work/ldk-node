@@ -23,15 +23,22 @@ use lightning::chain::{BestBlock, Listen};
 use lightning::events::bump_transaction::{Utxo, WalletSource};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::inbound_payment::ExpandedKey;
-use lightning::ln::msgs::{DecodeError, UnsignedGossipMessage};
-use lightning::ln::script::ShutdownScript;
-use lightning::sign::{
-	ChangeDestinationSource, EntropySource, InMemorySigner, KeysManager, NodeSigner, OutputSpender,
-	Recipient, SignerProvider, SpendableOutputDescriptor,
+use lightning::ln::chan_utils::{
+	ChannelPublicKeys, ChannelTransactionParameters, ClosingTransaction, CommitmentTransaction,
+	HTLCOutputInCommitment, HolderCommitmentTransaction,
 };
+use lightning::ln::msgs::{DecodeError, UnsignedChannelAnnouncement, UnsignedGossipMessage};
+use lightning::ln::script::ShutdownScript;
+use lightning::sign::ecdsa::EcdsaChannelSigner;
+use lightning::sign::{
+	ChangeDestinationSource, ChannelSigner, EntropySource, HTLCDescriptor, InMemorySigner,
+	KeysManager, NodeSigner, OutputSpender, Recipient, SignerProvider, SpendableOutputDescriptor,
+};
+use lightning::util::ser::{Writeable, Writer};
 
 use lightning::util::message_signing;
 use lightning_invoice::RawBolt11Invoice;
+use lightning_types::payment::PaymentPreimage;
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::{Balance, KeychainKind, PersistedWallet, SignOptions, Update};
@@ -775,6 +782,200 @@ where
 	}
 }
 
+/// Factory for creating TEE-backed channel signers.
+///
+/// Implemented by the host application to inject hardware-backed signing into ldk-node.
+/// When set on [`WalletKeysManager`], new channel signers are created through this factory
+/// instead of the default software path.
+pub trait TeeSignerFactory: Send + Sync {
+	/// Create a channel signer for a new channel.
+	///
+	/// The `software_signer` is a fully-derived [`InMemorySigner`] provided as a fallback
+	/// for mock/testing implementations. Hardware implementations may ignore it.
+	fn derive_channel_signer(
+		&self, channel_value_satoshis: u64, channel_keys_id: [u8; 32],
+		software_signer: InMemorySigner,
+	) -> HybridSigner;
+}
+
+/// A hybrid channel signer that dispatches between software and TEE hardware paths.
+///
+/// This enum is the associated `EcdsaSigner` type for [`WalletKeysManager`]'s [`SignerProvider`]
+/// impl, enabling runtime dispatch while satisfying LDK's compile-time type system.
+///
+/// - `Software`: Standard [`InMemorySigner`] (default, identical to upstream LDK behavior)
+/// - `Tee`: TEE-backed signer (mock in development, ATECC608A in production)
+pub enum HybridSigner {
+	/// Default software signer — delegates to LDK's InMemorySigner.
+	Software(InMemorySigner),
+	/// TEE channel signer. In mock mode: wraps InMemorySigner for type system validation.
+	/// In hardware mode (Phase 2): will delegate to ATECC608A.
+	Tee(InMemorySigner),
+}
+
+impl HybridSigner {
+	fn inner(&self) -> &InMemorySigner {
+		match self {
+			HybridSigner::Software(s) | HybridSigner::Tee(s) => s,
+		}
+	}
+
+	fn inner_mut(&mut self) -> &mut InMemorySigner {
+		match self {
+			HybridSigner::Software(s) | HybridSigner::Tee(s) => s,
+		}
+	}
+}
+
+impl Clone for HybridSigner {
+	fn clone(&self) -> Self {
+		match self {
+			HybridSigner::Software(s) => HybridSigner::Software(s.clone()),
+			HybridSigner::Tee(s) => HybridSigner::Tee(s.clone()),
+		}
+	}
+}
+
+impl Writeable for HybridSigner {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), lightning::io::Error> {
+		self.inner().write(writer)
+	}
+}
+
+impl ChannelSigner for HybridSigner {
+	fn get_per_commitment_point(
+		&self, idx: u64, secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<PublicKey, ()> {
+		self.inner().get_per_commitment_point(idx, secp_ctx)
+	}
+
+	fn release_commitment_secret(&self, idx: u64) -> Result<[u8; 32], ()> {
+		self.inner().release_commitment_secret(idx)
+	}
+
+	fn validate_holder_commitment(
+		&self, holder_tx: &HolderCommitmentTransaction,
+		outbound_htlc_preimages: Vec<PaymentPreimage>,
+	) -> Result<(), ()> {
+		self.inner().validate_holder_commitment(holder_tx, outbound_htlc_preimages)
+	}
+
+	fn validate_counterparty_revocation(&self, idx: u64, secret: &SecretKey) -> Result<(), ()> {
+		self.inner().validate_counterparty_revocation(idx, secret)
+	}
+
+	fn pubkeys(&self) -> &ChannelPublicKeys {
+		self.inner().pubkeys()
+	}
+
+	fn channel_keys_id(&self) -> [u8; 32] {
+		self.inner().channel_keys_id()
+	}
+
+	fn provide_channel_parameters(&mut self, channel_parameters: &ChannelTransactionParameters) {
+		self.inner_mut().provide_channel_parameters(channel_parameters)
+	}
+}
+
+impl EcdsaChannelSigner for HybridSigner {
+	fn sign_counterparty_commitment(
+		&self, commitment_tx: &CommitmentTransaction,
+		inbound_htlc_preimages: Vec<PaymentPreimage>,
+		outbound_htlc_preimages: Vec<PaymentPreimage>,
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<(Signature, Vec<Signature>), ()> {
+		self.inner().sign_counterparty_commitment(
+			commitment_tx,
+			inbound_htlc_preimages,
+			outbound_htlc_preimages,
+			secp_ctx,
+		)
+	}
+
+	fn sign_holder_commitment(
+		&self, commitment_tx: &HolderCommitmentTransaction,
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_holder_commitment(commitment_tx, secp_ctx)
+	}
+
+
+	fn sign_justice_revoked_output(
+		&self, justice_tx: &Transaction, input: usize, amount: u64,
+		per_commitment_key: &SecretKey, secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_justice_revoked_output(
+			justice_tx,
+			input,
+			amount,
+			per_commitment_key,
+			secp_ctx,
+		)
+	}
+
+	fn sign_justice_revoked_htlc(
+		&self, justice_tx: &Transaction, input: usize, amount: u64,
+		per_commitment_key: &SecretKey, htlc: &HTLCOutputInCommitment,
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_justice_revoked_htlc(
+			justice_tx,
+			input,
+			amount,
+			per_commitment_key,
+			htlc,
+			secp_ctx,
+		)
+	}
+
+	fn sign_holder_htlc_transaction(
+		&self, htlc_tx: &Transaction, input: usize, htlc_descriptor: &HTLCDescriptor,
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_holder_htlc_transaction(htlc_tx, input, htlc_descriptor, secp_ctx)
+	}
+
+	fn sign_counterparty_htlc_transaction(
+		&self, htlc_tx: &Transaction, input: usize, amount: u64,
+		per_commitment_point: &PublicKey, htlc: &HTLCOutputInCommitment,
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_counterparty_htlc_transaction(
+			htlc_tx,
+			input,
+			amount,
+			per_commitment_point,
+			htlc,
+			secp_ctx,
+		)
+	}
+
+	fn sign_closing_transaction(
+		&self, closing_tx: &ClosingTransaction, secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_closing_transaction(closing_tx, secp_ctx)
+	}
+
+	fn sign_holder_anchor_input(
+		&self, anchor_tx: &Transaction, input: usize, secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_holder_anchor_input(anchor_tx, input, secp_ctx)
+	}
+
+	fn sign_channel_announcement_with_funding_key(
+		&self, msg: &UnsignedChannelAnnouncement, secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_channel_announcement_with_funding_key(msg, secp_ctx)
+	}
+
+	fn sign_splicing_funding_input(
+		&self, tx: &Transaction, input_index: usize, input_value: u64,
+		secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
+	) -> Result<Signature, ()> {
+		self.inner().sign_splicing_funding_input(tx, input_index, input_value, secp_ctx)
+	}
+}
+
 /// Similar to [`KeysManager`], but overrides the destination and shutdown scripts so they are
 /// directly spendable by the BDK wallet.
 pub(crate) struct WalletKeysManager<B: Deref, E: Deref, L: Deref>
@@ -786,6 +987,7 @@ where
 	inner: KeysManager,
 	wallet: Arc<Wallet<B, E, L>>,
 	logger: L,
+	tee_signer_factory: Option<Arc<dyn TeeSignerFactory>>,
 }
 
 impl<B: Deref, E: Deref, L: Deref> WalletKeysManager<B, E, L>
@@ -803,7 +1005,12 @@ where
 		wallet: Arc<Wallet<B, E, L>>, logger: L,
 	) -> Self {
 		let inner = KeysManager::new(seed, starting_time_secs, starting_time_nanos);
-		Self { inner, wallet, logger }
+		Self { inner, wallet, logger, tee_signer_factory: None }
+	}
+
+	/// Set a TEE signer factory for hardware-backed channel signing.
+	pub fn set_tee_signer_factory(&mut self, factory: Arc<dyn TeeSignerFactory>) {
+		self.tee_signer_factory = Some(factory);
 	}
 
 	pub fn sign_message(&self, msg: &[u8]) -> String {
@@ -896,7 +1103,7 @@ where
 	E::Target: FeeEstimator,
 	L::Target: LdkLogger,
 {
-	type EcdsaSigner = InMemorySigner;
+	type EcdsaSigner = HybridSigner;
 
 	fn generate_channel_keys_id(
 		&self, inbound: bool, channel_value_satoshis: u64, user_channel_id: u128,
@@ -907,11 +1114,21 @@ where
 	fn derive_channel_signer(
 		&self, channel_value_satoshis: u64, channel_keys_id: [u8; 32],
 	) -> Self::EcdsaSigner {
-		self.inner.derive_channel_signer(channel_value_satoshis, channel_keys_id)
+		let software_signer =
+			self.inner.derive_channel_signer(channel_value_satoshis, channel_keys_id);
+		if let Some(factory) = &self.tee_signer_factory {
+			factory.derive_channel_signer(channel_value_satoshis, channel_keys_id, software_signer)
+		} else {
+			HybridSigner::Software(software_signer)
+		}
 	}
 
 	fn read_chan_signer(&self, reader: &[u8]) -> Result<Self::EcdsaSigner, DecodeError> {
-		self.inner.read_chan_signer(reader)
+		// This is a legacy fallback for channels persisted before LDK v0.0.113.
+		// Modern channels (v0.0.113+) always have channel_keys_id and go through
+		// derive_channel_signer() instead, which correctly routes through the
+		// TeeSignerFactory when present.
+		self.inner.read_chan_signer(reader).map(HybridSigner::Software)
 	}
 
 	fn get_destination_script(&self, _channel_keys_id: [u8; 32]) -> Result<ScriptBuf, ()> {
